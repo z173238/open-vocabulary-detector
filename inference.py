@@ -6,8 +6,6 @@ Supports zero-shot detection on remote sensing images with custom text prompts.
 Examples:
     # Remote sensing detection with custom categories
     python inference.py --image test.jpg \\
-        --config configs/lae_dino/lae_dino_swin-t_pretrain_LAE-1M.py \\
-        --weights checkpoints/lae_dino_swint_lae1m-28ca3a15.pth \\
         --texts 'airplane . ship . vehicle . bridge . harbor . storage tank'
 
     # Natural image detection
@@ -20,10 +18,10 @@ import cv2
 import numpy as np
 import torch
 from mmengine.config import Config
-from mmengine.runner import load_checkpoint
 from mmdet.registry import MODELS as MMDET_MODELS
 from mmengine.registry import MODELS as MMENGINE_MODELS
 from mmdet.structures import DetDataSample
+from geo_export import export_detections_to_shapefile
 
 # Force import all mmdet models to register LAEDINO, LAEDINOHead, etc.
 import mmdet.models  # noqa
@@ -44,10 +42,12 @@ def parse_args():
     parser.add_argument('--image', type=str, required=True,
                         help='Path to input image')
     parser.add_argument('--config', type=str,
-                        default='configs/lae_dino/lae_dino_swin-t_pretrain_LAE-1M.py',
+                        default='mmdetection_lae/configs/lae_dino/'
+                                'lae_dino_swin-t_finetune_DIOR_optical.py',
                         help='Path to config file')
     parser.add_argument('--weights', type=str,
-                        default='checkpoints/lae_dino_swint_lae1m-28ca3a15.pth',
+                        default='work_dirs/lae_dino_swin-t_DIOR_optical/'
+                                'best.pth',
                         help='Path to model checkpoint')
     parser.add_argument('--texts', type=str,
                         default='airplane . ship . vehicle . bridge . harbor . storage tank',
@@ -58,6 +58,10 @@ def parse_args():
                         help='Device for inference')
     parser.add_argument('--out-dir', type=str, default='outputs',
                         help='Output directory for visualization')
+    parser.add_argument(
+        '--shp-path', type=str, default=None,
+        help='Output Shapefile path. Defaults to '
+             '<out-dir>/<image>_detections.shp')
     return parser.parse_args()
 
 
@@ -103,7 +107,10 @@ def main():
     model = MMDET_MODELS.build(cfg.model)
 
     print(f"Loading checkpoint: {args.weights}")
-    load_checkpoint(model, args.weights, map_location=args.device)
+    checkpoint = torch.load(
+        args.weights, map_location=args.device, weights_only=False)
+    state_dict = checkpoint.get('state_dict', checkpoint)
+    model.load_state_dict(state_dict, strict=False)
     model = model.to(args.device)
     model.eval()
 
@@ -150,6 +157,12 @@ def main():
 
     if len(pred_instances) == 0:
         print("No objects detected.")
+        shp_path = args.shp_path or os.path.join(
+            args.out_dir,
+            os.path.basename(args.image).rsplit('.', 1)[0] + '_detections.shp')
+        shp_path, coordinate_mode = export_detections_to_shapefile(
+            args.image, shp_path, [], [], [])
+        print(f"Shapefile saved to: {shp_path} [{coordinate_mode}]")
         return
 
     scores = pred_instances.scores.cpu().numpy()
@@ -164,6 +177,12 @@ def main():
 
     if len(scores) == 0:
         print(f"No objects above score threshold {args.score_thr}.")
+        shp_path = args.shp_path or os.path.join(
+            args.out_dir,
+            os.path.basename(args.image).rsplit('.', 1)[0] + '_detections.shp')
+        shp_path, coordinate_mode = export_detections_to_shapefile(
+            args.image, shp_path, [], [], [])
+        print(f"Shapefile saved to: {shp_path} [{coordinate_mode}]")
         return
 
     print(f"\nDetected {len(scores)} objects:")
@@ -191,6 +210,13 @@ def main():
     out_path = os.path.join(args.out_dir, out_name)
     cv2.imwrite(out_path, out_img)
     print(f"\nResult saved to: {out_path}")
+
+    shp_path = args.shp_path or os.path.join(
+        args.out_dir,
+        os.path.basename(args.image).rsplit('.', 1)[0] + '_detections.shp')
+    shp_path, coordinate_mode = export_detections_to_shapefile(
+        args.image, shp_path, bboxes, scores, label_names)
+    print(f"Shapefile saved to: {shp_path} [{coordinate_mode}]")
 
 
 if __name__ == '__main__':

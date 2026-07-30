@@ -10,10 +10,10 @@ import cv2
 import numpy as np
 import torch
 from mmengine.config import Config
-from mmengine.runner import load_checkpoint
 from mmdet.registry import MODELS as MMDET_MODELS
 from mmengine.registry import MODELS as MMENGINE_MODELS
 from mmdet.structures import DetDataSample
+from geo_export import export_detections_to_shapefile
 import mmdet.models  # noqa
 
 # Register mmdet data preprocessors in mmengine's MODELS
@@ -28,8 +28,15 @@ for _name in ['DetDataPreprocessor', 'MultiBranchDataPreprocessor',
 def parse_args():
     parser = argparse.ArgumentParser(description='LAE-DINO Sliding Window Inference')
     parser.add_argument('--image', type=str, required=True, help='Path to large image')
-    parser.add_argument('--config', type=str, required=True, help='Path to config file')
-    parser.add_argument('--weights', type=str, required=True, help='Path to checkpoint')
+    parser.add_argument(
+        '--config',
+        default='mmdetection_lae/configs/lae_dino/'
+                'lae_dino_swin-t_finetune_DIOR_optical.py',
+        help='Path to config file')
+    parser.add_argument(
+        '--weights',
+        default='work_dirs/lae_dino_swin-t_DIOR_optical/best.pth',
+        help='Path to checkpoint')
     parser.add_argument('--texts', type=str, required=True,
                         help='Categories separated by " . "')
     parser.add_argument('--tile-size', type=int, default=1024, help='Tile size in pixels')
@@ -38,6 +45,10 @@ def parse_args():
     parser.add_argument('--nms-thr', type=float, default=0.5, help='NMS IoU threshold for merging')
     parser.add_argument('--device', type=str, default='cuda:0', help='Device')
     parser.add_argument('--out-dir', type=str, default='outputs', help='Output directory')
+    parser.add_argument(
+        '--shp-path', type=str, default=None,
+        help='Output Shapefile path. Defaults to '
+             '<out-dir>/<image>_detections.shp')
     return parser.parse_args()
 
 
@@ -65,6 +76,21 @@ def nms(boxes, scores, iou_threshold):
         iou = inter / (areas[i] + areas[order[1:]] - inter)
         order = order[1:][iou < iou_threshold]
     return keep
+
+
+def class_aware_nms(boxes, scores, labels, iou_threshold):
+    """Run NMS independently for each open-vocabulary class."""
+    keep = []
+    labels_array = np.asarray(labels)
+    for label in dict.fromkeys(labels):
+        class_indices = np.flatnonzero(labels_array == label)
+        class_keep = nms(
+            [boxes[i] for i in class_indices],
+            [scores[i] for i in class_indices],
+            iou_threshold,
+        )
+        keep.extend(class_indices[class_keep].tolist())
+    return sorted(keep, key=lambda index: scores[index], reverse=True)
 
 
 def get_color(idx):
@@ -101,7 +127,10 @@ def main():
     print("Building model...")
     model = MMDET_MODELS.build(cfg.model)
     print(f"Loading checkpoint: {args.weights}")
-    load_checkpoint(model, args.weights, map_location=args.device)
+    checkpoint = torch.load(
+        args.weights, map_location=args.device, weights_only=False)
+    state_dict = checkpoint.get('state_dict', checkpoint)
+    model.load_state_dict(state_dict, strict=False)
     model = model.to(args.device)
     model.eval()
 
@@ -196,10 +225,17 @@ def main():
 
     if len(all_boxes) == 0:
         print("No objects detected.")
+        shp_path = args.shp_path or os.path.join(
+            args.out_dir,
+            os.path.basename(args.image).rsplit('.', 1)[0] + '_detections.shp')
+        shp_path, coordinate_mode = export_detections_to_shapefile(
+            args.image, shp_path, [], [], [])
+        print(f"Shapefile saved to: {shp_path} [{coordinate_mode}]")
         return
 
-    # NMS to merge overlapping detections from adjacent tiles
-    keep = nms(all_boxes, all_scores, args.nms_thr)
+    # Merge duplicate tile detections without suppressing different classes.
+    keep = class_aware_nms(
+        all_boxes, all_scores, all_labels, args.nms_thr)
     final_boxes = [all_boxes[i] for i in keep]
     final_scores = [all_scores[i] for i in keep]
     final_labels = [all_labels[i] for i in keep]
@@ -230,6 +266,13 @@ def main():
     out_path = os.path.join(args.out_dir, out_name)
     cv2.imwrite(out_path, out_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
     print(f"\nResult saved to: {out_path}")
+
+    shp_path = args.shp_path or os.path.join(
+        args.out_dir,
+        os.path.basename(args.image).rsplit('.', 1)[0] + '_detections.shp')
+    shp_path, coordinate_mode = export_detections_to_shapefile(
+        args.image, shp_path, final_boxes, final_scores, final_labels)
+    print(f"Shapefile saved to: {shp_path} [{coordinate_mode}]")
 
 
 if __name__ == '__main__':

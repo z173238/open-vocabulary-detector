@@ -94,6 +94,8 @@ class BertModel(BaseModel):
             the embedded model. Defaults to 1.
         use_checkpoint (bool, optional): whether to use gradient checkpointing.
              Defaults to False.
+        frozen (bool, optional): whether to freeze the language backbone and
+            keep it in evaluation mode. Defaults to False.
     """
 
     def __init__(self,
@@ -105,6 +107,7 @@ class BertModel(BaseModel):
                  add_pooling_layer: bool = False,
                  num_layers_of_embedded: int = 1,
                  use_checkpoint: bool = False,
+                 frozen: bool = False,
                  **kwargs) -> None:
 
         super().__init__(**kwargs)
@@ -124,6 +127,9 @@ class BertModel(BaseModel):
                               add_pooling_layer=add_pooling_layer,
                               num_layers_of_embedded=num_layers_of_embedded,
                               use_checkpoint=use_checkpoint))]))
+        self.frozen = frozen
+        if self.frozen:
+            self.language_backbone.requires_grad_(False)
 
         self.use_sub_sentence_represent = use_sub_sentence_represent
         if self.use_sub_sentence_represent:
@@ -133,6 +139,13 @@ class BertModel(BaseModel):
 
             self.special_tokens = self.tokenizer.convert_tokens_to_ids(
                 special_tokens_list)
+
+    def train(self, mode: bool = True):
+        """Keep a frozen language backbone in evaluation mode."""
+        super().train(mode)
+        if self.frozen:
+            self.language_backbone.eval()
+        return self
 
     def forward(self, captions: Sequence[str], **kwargs) -> dict:
         """Forward function."""
